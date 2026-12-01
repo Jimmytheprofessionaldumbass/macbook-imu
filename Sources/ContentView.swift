@@ -276,11 +276,11 @@ struct ReadoutRow: View {
     var body: some View {
         HStack {
             Text(label)
-                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(Color.secondary)
             Spacer(minLength: 8)
             Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(tint)
         }
     }
@@ -302,7 +302,7 @@ struct ContentView: View {
             }
             .padding(.bottom, 8)
         }
-        .frame(minWidth: 940, idealWidth: 1000, minHeight: 660, idealHeight: 700)
+        .frame(minWidth: 1000, idealWidth: 1060, minHeight: 780, idealHeight: 820)
         .onAppear { model.start() }
         .onDisappear { model.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .macIMUWillTerminate)) { _ in
@@ -326,7 +326,7 @@ struct ContentView: View {
     private var numbersPane: some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
                     group("ACCELEROMETER") {
                         ReadoutRow(label: "x", value: fmt(model.accel.x, 4) + " g", tint: Color.green)
                         ReadoutRow(label: "y", value: fmt(model.accel.y, 4) + " g", tint: Color.green)
@@ -356,6 +356,15 @@ struct ContentView: View {
                         )
                         ReadoutRow(label: "hinge offset", value: "215 mm")
                         ReadoutRow(label: "display", value: "290 × 188.5 mm")
+                    }
+                    group("DISPLAY POSE (anchor frame)") {
+                        ReadoutRow(label: "centre mm",
+                                   value: model.poseCentreText,
+                                   tint: Color.accentColor)
+                        ReadoutRow(label: "normal", value: model.poseNormalText)
+                        ReadoutRow(label: "lean", value: model.poseLeanText)
+                        ReadoutRow(label: "facing yaw", value: model.poseYawText)
+                        ReadoutRow(label: "hinge→centre", value: model.poseDistanceText)
                     }
                     group("SENSOR") {
                         ReadoutRow(label: "temperature", value: fmt(model.temperature, 1) + " °C")
@@ -412,13 +421,13 @@ struct ContentView: View {
 
     @ViewBuilder
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(Color.secondary.opacity(0.7))
             content()
         }
-        .padding(9)
+        .padding(7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -445,6 +454,7 @@ final class IMUViewModel: ObservableObject {
     @Published var temperature: Double = 0
     @Published var lidAngle: Double? = nil
     @Published var worldMode = false
+    @Published var displayPose: DisplayPose? = nil
     @Published var accelCount = 0
     @Published var gyroCount = 0
     @Published var stateText = "idle"
@@ -465,6 +475,33 @@ final class IMUViewModel: ObservableObject {
         guard m > 0.001 else { return "—" }
         let g = accel.scaled(1 / m)
         return String(format: "%.3f %.3f %.3f", g.x, g.y, g.z)
+    }
+
+    // MARK: Display pose text
+
+    var poseCentreText: String {
+        guard let p = displayPose else { return "—" }
+        return String(format: "%.0f, %.0f, %.0f", p.centre.x, p.centre.y, p.centre.z)
+    }
+
+    var poseNormalText: String {
+        guard let p = displayPose else { return "—" }
+        return String(format: "%.3f, %.3f, %.3f", p.normal.x, p.normal.y, p.normal.z)
+    }
+
+    var poseLeanText: String {
+        guard let p = displayPose else { return "—" }
+        return String(format: "%+.1f°", p.leanFromVertical)
+    }
+
+    var poseYawText: String {
+        guard let p = displayPose else { return "—" }
+        return String(format: "%+.1f°", p.facingYaw)
+    }
+
+    var poseDistanceText: String {
+        guard let p = displayPose else { return "—" }
+        return String(format: "%.0f mm", p.hingeToCentre)
     }
 
     func start() {
@@ -517,6 +554,9 @@ final class IMUViewModel: ObservableObject {
         yaw = euler.yaw
         temperature = reading.temperature
         lidAngle = reading.lidAngle
+        if let lid = reading.lidAngle, reading.accelCount > 0 {
+            displayPose = DisplayPose.compute(orientation: reading.orientation, lidAngle: lid)
+        }
         accelCount = reading.accelCount
         gyroCount = reading.gyroCount
         accelTrace = stream.accelTrace

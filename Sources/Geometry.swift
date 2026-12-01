@@ -161,3 +161,65 @@ enum MacBookModel {
         return corners
     }
 }
+
+
+// MARK: - Display pose in an anchor frame
+
+/// Where the display panel actually is, expressed in the **anchor frame**.
+///
+/// The anchor frame is the device's own pose at the moment the attitude filter
+/// was seeded (start-up or Recalibrate). Everything here is an exact rigid-body
+/// transform: `world = R(attitude) · base`, so it does not drift.
+///
+/// It is *not* a global position: without solving displacement (issue #1) we
+/// cannot know how far the anchor itself has moved. Translating the laptop does
+/// not change these numbers — only rotating it does. That is the honest limit,
+/// and it is what makes this useful: it is the pose, exactly.
+struct DisplayPose {
+    /// Panel centre in millimetres, anchor frame.
+    var centre: Vec3
+    /// Unit normal of the panel, pointing out of the screen toward the viewer.
+    var normal: Vec3
+    /// The four panel corners, anchor frame (bottom-right, bottom-left,
+    /// top-left, top-right as seen by the viewer).
+    var corners: [Vec3]
+    /// Hinge axis in the same frame.
+    var hinge: Vec3
+
+    /// Lean of the screen surface from vertical, degrees.
+    /// 0 = upright (normal horizontal), +90 = flat facing the ceiling.
+    var leanFromVertical: Double {
+        asin(max(-1, min(1, normal.z))) * 180 / .pi
+    }
+
+    /// Compass-style yaw of the screen's outward direction in the anchor frame,
+    /// degrees: 0 = normal points toward +x (right), 90 = toward +y (back).
+    var facingYaw: Double {
+        atan2(normal.y, normal.x) * 180 / .pi
+    }
+
+    /// Distance from the hinge axis to the panel centre, millimetres.
+    var hingeToCentre: Double {
+        (centre - hinge).magnitude
+    }
+
+    /// Build the pose for a given attitude and lid angle.
+    static func compute(orientation: Quaternion, lidAngle: Double) -> DisplayPose {
+        let m = orientation.rotationMatrix
+        func toWorld(_ v: Vec3) -> Vec3 {
+            Vec3(
+                x: m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+                y: m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+                z: m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z
+            )
+        }
+
+        let pose = MacBookModel.displayPose(angleDegrees: lidAngle)
+        return DisplayPose(
+            centre: toWorld(pose.centre),
+            normal: toWorld(pose.normal),
+            corners: MacBookModel.displayCorners(angleDegrees: lidAngle).map(toWorld),
+            hinge: toWorld(MacBookModel.hingeOrigin)
+        )
+    }
+}

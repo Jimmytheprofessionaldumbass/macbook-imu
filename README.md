@@ -25,6 +25,25 @@ Headless check (no window, 4 s, prints readings and exits):
 | Centre | Accelerometer (g), gyroscope (°/s), bias estimate, orientation (roll/pitch/yaw, quaternion, gravity direction), sensor state, temperature, sample counts. |
 | Right | Scrolling strip chart: `|accel|` (0–2 g) and `|gyro|` (0–180 °/s). |
 
+The 3D pane draws the **actual machine**: base slab, hinged lid, display panel, hinge
+axis, and a gravity arrow, on a world grid. Two camera modes:
+
+- **World** — camera fixed to the desk. The laptop moves and tilts against a fixed
+  reference, which is what you want when checking that the reading is *true*.
+- **Device** — camera bolted to the laptop. The world swings around it, which keeps the
+  shape readable at any attitude.
+
+### Display pose
+
+The panel's position is computed as an exact rigid-body transform
+`world = R(attitude) · base`, and shown as centre, normal, lean, facing yaw and
+hinge→centre distance.
+
+**Read the caveat honestly:** this is the pose in the **anchor frame** — the device's
+attitude when the filter was seeded (launch / Recalibrate). It is exact, but it is not a
+global position: if you *translate* the laptop the numbers don't change, because we
+don't yet know displacement. Closing that gap is issue #1.
+
 Buttons in the header: **Recalibrate** (re-zero attitude and re-measure gyro bias) and **Quit**.
 
 ## How it works
