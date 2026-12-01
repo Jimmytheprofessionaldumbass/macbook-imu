@@ -188,6 +188,84 @@ final class AHRS {
     }
 }
 
+// MARK: - Lid angle sensor
+
+/// Reads the MacBook lid-angle sensor: HID sensor page 0x20, usage 0x8A (138),
+/// feature report 1 → three bytes `[reportID, angleLo, angleHi]` little-endian
+/// degrees. Polled, because it does not stream.
+///
+/// TRAP: the IOHIDManager must be retained for as long as the device is used.
+/// If it is released (e.g. it was a local in a function that returned), ARC
+/// closes the underlying device and every later GetReport fails.
+final class LidAngleSensor {
+    private static let page = 0x20
+    private static let usage = 0x8A
+    private static let vid = 0x05AC
+    private static let pid = 0x8104
+
+    private var manager: IOHIDManager?
+    private var device: IOHIDDevice?
+    private(set) var lastError: String?
+
+    func start() {
+        let options = IOOptionBits(kIOHIDOptionsTypeNone)
+        let manager = IOHIDManagerCreate(kCFAllocatorDefault, options)
+        let match: [String: Any] = [
+            kIOHIDDeviceUsagePageKey as String: Self.page,
+            kIOHIDDeviceUsageKey as String: Self.usage,
+            kIOHIDTransportKey as String: "SPU",
+        ]
+        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+        guard IOHIDManagerOpen(manager, options) == kIOReturnSuccess else {
+            lastError = "lid: IOHIDManagerOpen failed"
+            return
+        }
+        guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, !devices.isEmpty else {
+            lastError = "lid: no sensor matched (page 0x20 usage 0x8A, SPU)"
+            return
+        }
+        for candidate in devices {
+            guard IOHIDDeviceOpen(candidate, options) == kIOReturnSuccess else { continue }
+            if readAngle(from: candidate) != nil {
+                self.device = candidate
+                self.manager = manager      // keep manager alive with the device
+                lastError = nil
+                return
+            }
+            IOHIDDeviceClose(candidate, options)
+        }
+        lastError = "lid: matched devices but none answered feature report 1"
+    }
+
+    /// Current lid angle in degrees: 0 = closed, ~90 = upright, up to ~180.
+    /// Returns nil when the reading is unavailable or clearly invalid.
+    func readAngle() -> Double? {
+        guard let device else { return nil }
+        return readAngle(from: device)
+    }
+
+    private func readAngle(from device: IOHIDDevice) -> Double? {
+        var bytes = [UInt8](repeating: 0, count: 8)
+        var length = CFIndex(bytes.count)
+        let result = IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, 1, &bytes, &length)
+        guard result == kIOReturnSuccess, length >= 3 else { return nil }
+        let raw = Int(bytes[1]) | (Int(bytes[2]) << 8)
+        // 1 is the docked/closed sentinel; anything above 200 is a bad transient.
+        if raw == 1 { return 0 }
+        guard (0...200).contains(raw) else { return nil }
+        return Double(raw)
+    }
+
+    func stop() {
+        if let device { IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        if let manager { IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        device = nil
+        manager = nil
+    }
+
+    deinit { stop() }
+}
+
 // MARK: - Sensor plumbing
 
 private enum SensorKind: Int {
@@ -217,6 +295,7 @@ struct IMUReading {
     var orientation = Quaternion()
     var gravity = Vec3()
     var bias = Vec3()
+    var lidAngle: Double? = nil
     var lastUpdate = Date()
 }
 
@@ -263,6 +342,7 @@ final class IMUStream {
     private var runLoopThread: Thread?
     private var runLoopRef: CFRunLoop?
     private let ahrs = AHRS()
+    private let lid = LidAngleSensor()
 
     private var gyroBias = Vec3()
     private var biasSamples: [Vec3] = []
@@ -294,6 +374,9 @@ final class IMUStream {
 
         setState(.starting)
 
+        // The lid-angle sensor is polled, so it just needs opening.
+        lid.start()
+
         // Wake the sensor hub first, otherwise the HID devices stay silent.
         wakeDriver(usage: SensorKind.accel.rawValue, intervalUS: IMUConstants.accelIntervalUS)
         wakeDriver(usage: SensorKind.gyro.rawValue, intervalUS: IMUConstants.gyroIntervalUS)
@@ -307,6 +390,7 @@ final class IMUStream {
 
     func stop() {
         stopDrivers()
+        lid.stop()
         if let rl = runLoopRef {
             CFRunLoopStop(rl)
         }
@@ -326,7 +410,10 @@ final class IMUStream {
 
     var currentReading: IMUReading {
         lock.lock(); defer { lock.unlock() }
-        return reading
+        var snapshot = reading
+        // The lid is independent of the IMU stream and is polled, so read it here.
+        snapshot.lidAngle = lid.readAngle()
+        return snapshot
     }
 
     /// Re-zero the attitude and re-measure the gyro bias.
