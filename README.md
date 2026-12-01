@@ -114,7 +114,26 @@ and re-verified them here. Useful references:
   `applicationDidFinishLaunching` breaks SwiftUI window creation — do it in `init()`.
 - **`open -g`** launches without stealing focus (Jimmy's rule: never steal focus).
 
-## Next ideas (not built)
+## Ideas backlog
+
+Tracked as GitHub issues in this repo — one issue per idea, labelled
+`idea` / `feasible` / `hard-stretch` / `research`.
+
+| # | Idea | Difficulty |
+|---|---|---|
+| 1 | Spatial framework: model the MacBook in 3D, track where the display is | hard-stretch |
+| 2 | Gyro mouse steering for FPS / driving games | feasible |
+| 3 | Auto-rotate the display from orientation ("iPad mode") | feasible |
+| 4 | Tilt-to-scroll / tilt-to-pan | feasible |
+| 5 | Tap / knock detection for shortcuts | feasible |
+| 6 | Infer physical context: desk vs lap vs bag | research |
+| 7 | Heartbeat via ballistocardiography | research |
+| 8 | Impact / screen-shake logger | feasible |
+| 9 | Fuse the measured filter constants into the app | research |
+
+---
+
+## Older idea sketch (kept for detail)
 
 - **Gyro → mouse steering** for FPS / driving games (Asphalt-style). Gyro yaw rate
   maps to mouse delta; needs a sensitivity curve and a dead zone, plus a way to
