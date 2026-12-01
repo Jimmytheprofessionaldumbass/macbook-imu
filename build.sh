@@ -16,6 +16,7 @@ xcrun swiftc -O \
     -o "$APP/Contents/MacOS/MacIMULive" \
     "$HERE/Sources/IMU.swift" \
     "$HERE/Sources/Geometry.swift" \
+    "$HERE/Sources/Odometry.swift" \
     "$HERE/Sources/ContentView.swift" \
     "$HERE/Sources/MacIMULiveApp.swift"
 

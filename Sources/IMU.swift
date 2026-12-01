@@ -296,6 +296,7 @@ struct IMUReading {
     var gravity = Vec3()
     var bias = Vec3()
     var lidAngle: Double? = nil
+    var odometry = OdometrySample()
     var lastUpdate = Date()
 }
 
@@ -343,6 +344,7 @@ final class IMUStream {
     private var runLoopRef: CFRunLoop?
     private let ahrs = AHRS()
     private let lid = LidAngleSensor()
+    private let odometry = Odometry()
 
     private var gyroBias = Vec3()
     private var biasSamples: [Vec3] = []
@@ -413,12 +415,14 @@ final class IMUStream {
         var snapshot = reading
         // The lid is independent of the IMU stream and is polled, so read it here.
         snapshot.lidAngle = lid.readAngle()
+        snapshot.odometry = odometry.current
         return snapshot
     }
 
     /// Re-zero the attitude and re-measure the gyro bias.
     func recalibrate() {
         lock.lock()
+        odometry.reset()
         ahrs.reset()
         calibrating = true
         biasSamples.removeAll()
@@ -594,6 +598,12 @@ final class IMUStream {
         }
 
         reading.bias = gyroBias
+        // Displacement: only advances while genuinely moving; rest re-anchors.
+        odometry.update(accel: reading.accel,
+                        gyroDegPerSec: reading.gyro,
+                        orientation: reading.orientation,
+                        now: now)
+        reading.odometry = odometry.current
         reading.lastUpdate = Date()
         accelTrace.append(reading.accel.magnitude)
         gyroTrace.append(reading.gyro.magnitude)

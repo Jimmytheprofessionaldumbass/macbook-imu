@@ -21,10 +21,17 @@ import SwiftUI
 ///   * DEVICE — camera is locked to the laptop. The laptop always looks like a
 ///              laptop and the *world* (grid + gravity) swings around it, which
 ///              makes the shape and the lid legible at any attitude.
+/// What the camera is bolted to.
+enum AnchorMode: String, CaseIterable {
+    case world   = "World"     // fixed to the desk
+    case device  = "Device"    // fixed to the laptop body
+    case display = "Display"   // fixed to the screen panel (the panel is the origin)
+}
+
 struct MacBookModelView: View {
     let orientation: Quaternion
     let lidAngle: Double
-    let worldMode: Bool
+    let mode: AnchorMode
 
     private let cameraElevation = 0.55      // radians above horizontal
     private let gridHalf: Double = 300      // mm
@@ -55,24 +62,58 @@ struct MacBookModelView: View {
         // camera looks at the world, so we apply m. In DEVICE mode the camera is
         // bolted to the laptop, so we skip m and instead map world geometry back
         // into the base frame.
-        func viewMatrix(_ p: Vec3) -> (x: Double, y: Double, z: Double) {
-            if worldMode {
-                let wx = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z
-                let wy = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z
-                let wz = m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z
-                return (wx, wy, wz)
-            }
-            return (p.x, p.y, p.z)
+        // Display frame basis, expressed in the base frame. The lid rotates
+        // about the hinge, so this depends on the lid angle but NOT on attitude.
+        //   ex = along the hinge (screen right)
+        //   ey = up the lid  (screen up)
+        //   ez = out of the screen (toward the viewer)
+        let lidFrame = MacBookModel.lidFrame(angleDegrees: lidAngle)
+        let ex = lidFrame.right
+        let ey = lidFrame.along
+        let ez = lidFrame.normal
+        let panelCentre = MacBookModel.displayPose(angleDegrees: lidAngle).centre
+
+        @inline(__always) func dot(_ a: Vec3, _ b: Vec3) -> Double {
+            a.x * b.x + a.y * b.y + a.z * b.z
+        }
+        /// Express a base-frame point in the display frame.
+        @inline(__always) func toDisplay(_ p: Vec3) -> Vec3 {
+            let d = p - panelCentre
+            return Vec3(x: dot(d, ex), y: dot(d, ey), z: dot(d, ez))
         }
 
-        /// Maps a point given in WORLD coordinates into the frame the camera uses.
+        func viewMatrix(_ p: Vec3) -> (x: Double, y: Double, z: Double) {
+            switch mode {
+            case .world:
+                return (m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z,
+                        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z,
+                        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z)
+            case .device:
+                return (p.x, p.y, p.z)
+            case .display:
+                let d = toDisplay(p)
+                return (d.x, d.y, d.z)
+            }
+        }
+
+        /// Maps a WORLD point into the frame the camera uses.
         func worldToView(_ w: Vec3) -> (x: Double, y: Double, z: Double) {
-            if worldMode { return (w.x, w.y, w.z) }
-            // Device mode: world -> base = mᵀ · w
-            let x = m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z
-            let y = m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z
-            let z = m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z
-            return (x, y, z)
+            switch mode {
+            case .world:
+                return (w.x, w.y, w.z)
+            case .device:
+                // world -> base is mᵀ·w
+                return (m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z,
+                        m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z,
+                        m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z)
+            case .display:
+                // world -> base -> display
+                let b = Vec3(x: m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z,
+                             y: m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z,
+                             z: m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z)
+                let d = toDisplay(b)
+                return (d.x, d.y, d.z)
+            }
         }
 
         func project(_ v: (x: Double, y: Double, z: Double)) -> CGPoint {
@@ -185,16 +226,25 @@ struct MacBookModelView: View {
         ctx.stroke(hingePath, with: .color(Color.orange), lineWidth: 3)
 
         // ── Gravity ───────────────────────────────────────────────────────────
-        // World-down is −z in world; in the base frame that is mᵀ·(0,0,−1).
+        // World-down is −z in the world. Express it in whichever frame the
+        // camera is using, so the arrow always means "this way is down".
+        let downBase = Vec3(x: -m[2][0], y: -m[2][1], z: -m[2][2])
         let gBase: Vec3
-        if worldMode {
+        switch mode {
+        case .world:
             gBase = Vec3(x: 0, y: 0, z: -1)
-        } else {
-            gBase = Vec3(x: -m[2][0], y: -m[2][1], z: -m[2][2])
+        case .device:
+            gBase = downBase
+        case .display:
+            // base -> display (direction only, no translation)
+            gBase = Vec3(x: dot(downBase, ex), y: dot(downBase, ey), z: dot(downBase, ez))
         }
+
         // Arrow drawn at a fixed screen length so it stays readable at any
         // attitude; direction is what carries the information.
-        let gOrigin = Vec3(x: 0, y: 0, z: 40)
+        let gOrigin: Vec3 = mode == .display
+            ? Vec3(x: 0, y: -120, z: 10)     // below the panel
+            : Vec3(x: 0, y: 0, z: 40)
         let gTip = Vec3(x: gBase.x * 200, y: gBase.y * 200, z: gBase.z * 200 + 40)
         let pa = projectBase(gOrigin)
         let pb = projectBase(gTip)
@@ -303,7 +353,20 @@ struct ContentView: View {
             .padding(.bottom, 8)
         }
         .frame(minWidth: 1000, idealWidth: 1060, minHeight: 780, idealHeight: 820)
-        .onAppear { model.start() }
+        .onAppear {
+            model.start()
+            // macOS restores the last window state, which may be "minimized".
+            // Deminiaturize after the window exists (doing this before creation
+            // breaks SwiftUI's WindowGroup).
+            for delay in [0.05, 0.3, 0.8] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    for window in NSApp.windows where window.canBecomeMain {
+                        if window.isMiniaturized { window.deminiaturize(nil) }
+                        window.makeKeyAndOrderFront(nil)
+                    }
+                }
+            }
+        }
         .onDisappear { model.stop() }
         .onReceive(NotificationCenter.default.publisher(for: .macIMUWillTerminate)) { _ in
             model.stop()
@@ -314,7 +377,7 @@ struct ContentView: View {
         VStack(spacing: 8) {
             MacBookModelView(orientation: model.orientation,
                              lidAngle: model.lidAngle ?? 105,
-                             worldMode: model.worldMode)
+                             mode: model.anchorMode)
             Text("orange = hinge · blue = display · green = gravity")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.secondary)
@@ -366,6 +429,21 @@ struct ContentView: View {
                         ReadoutRow(label: "facing yaw", value: model.poseYawText)
                         ReadoutRow(label: "hinge→centre", value: model.poseDistanceText)
                     }
+                    group("ODOMETRY (ZUPT)") {
+                        ReadoutRow(label: "offset",
+                                   value: String(format: "%.1f, %.1f, %.1f cm",
+                                                 model.odometry.position.x * 100,
+                                                 model.odometry.position.y * 100,
+                                                 model.odometry.position.z * 100),
+                                   tint: model.odometry.atRest ? Color.secondary : Color.orange)
+                        ReadoutRow(label: "speed", value: String(format: "%.2f m/s", model.odometry.speed))
+                        ReadoutRow(label: "state",
+                                   value: model.odometry.atRest
+                                        ? String(format: "AT REST %.1fs", model.odometry.restDuration)
+                                        : String(format: "MOVING · peak %.1f cm", model.odometry.lastBurstDistance * 100),
+                                   tint: model.odometry.atRest ? Color.green : Color.orange)
+                        ReadoutRow(label: "bursts", value: "\(model.odometry.bursts)")
+                    }
                     group("SENSOR") {
                         ReadoutRow(label: "temperature", value: fmt(model.temperature, 1) + " °C")
                         ReadoutRow(label: "samples a/g", value: "\(model.accelCount) / \(model.gyroCount)")
@@ -402,11 +480,9 @@ struct ContentView: View {
                     .foregroundStyle(Color.secondary)
             }
             Spacer()
-            Button(model.worldMode ? "World" : "Device") { model.worldMode.toggle() }
+            Button(model.anchorMode.rawValue) { model.cycleAnchor() }
                 .controlSize(.small)
-                .help(model.worldMode
-                      ? "Camera fixed to the desk: the laptop moves and tilts"
-                      : "Camera fixed to the laptop: the world swings around it")
+                .help(model.anchorHelp)
             Button("Recalibrate") { model.recalibrate() }
                 .controlSize(.small)
             Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -453,8 +529,9 @@ final class IMUViewModel: ObservableObject {
     @Published var yaw: Double = 0
     @Published var temperature: Double = 0
     @Published var lidAngle: Double? = nil
-    @Published var worldMode = false
+    @Published var anchorMode: AnchorMode = .device
     @Published var displayPose: DisplayPose? = nil
+    @Published var odometry = OdometrySample()
     @Published var accelCount = 0
     @Published var gyroCount = 0
     @Published var stateText = "idle"
@@ -475,6 +552,25 @@ final class IMUViewModel: ObservableObject {
         guard m > 0.001 else { return "—" }
         let g = accel.scaled(1 / m)
         return String(format: "%.3f %.3f %.3f", g.x, g.y, g.z)
+    }
+
+    func cycleAnchor() {
+        switch anchorMode {
+        case .world:   anchorMode = .device
+        case .device:  anchorMode = .display
+        case .display: anchorMode = .world
+        }
+    }
+
+    var anchorHelp: String {
+        switch anchorMode {
+        case .world:
+            return "Camera fixed to the desk — the laptop moves against a fixed reference"
+        case .device:
+            return "Camera fixed to the laptop body — the world swings around it"
+        case .display:
+            return "Camera fixed to the screen panel — the panel is the origin"
+        }
     }
 
     // MARK: Display pose text
@@ -554,6 +650,7 @@ final class IMUViewModel: ObservableObject {
         yaw = euler.yaw
         temperature = reading.temperature
         lidAngle = reading.lidAngle
+        odometry = reading.odometry
         if let lid = reading.lidAngle, reading.accelCount > 0 {
             displayPose = DisplayPose.compute(orientation: reading.orientation, lidAngle: lid)
         }
