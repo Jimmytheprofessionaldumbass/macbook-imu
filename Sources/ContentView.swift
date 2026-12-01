@@ -13,21 +13,35 @@ import SwiftUI
 
 // MARK: - 3D model view
 
-/// Draws the actual MacBook as two hinged slabs: the base and the lid, with the
-/// active display area marked on the lid. Everything is built in millimetres in
-/// the base frame (see Geometry.swift), rotated by the live attitude, then
-/// projected through a fixed front-above camera.
+/// Draws the MacBook as two hinged slabs on a world grid.
+///
+/// Two camera modes, because they answer different questions:
+///   * WORLD  — camera is fixed to the desk. The laptop moves and tilts, so you
+///              see its true attitude relative to gravity and the world.
+///   * DEVICE — camera is locked to the laptop. The laptop always looks like a
+///              laptop and the *world* (grid + gravity) swings around it, which
+///              makes the shape and the lid legible at any attitude.
 struct MacBookModelView: View {
     let orientation: Quaternion
     let lidAngle: Double
+    let worldMode: Bool
 
-    private let cameraElevation = 0.62   // radians above the horizontal
-    private let mmPerPixelDenominator: Double = 400
+    private let cameraElevation = 0.55      // radians above horizontal
+    private let gridHalf: Double = 300      // mm
+    private let gridStep: Double = 60       // mm
+
+    // Aluminium-ish materials: fixed colours so the solid reads in both light
+    // and dark appearance (system background colours vanish in dark mode).
+    private let topMaterial   = Color(red: 0.78, green: 0.80, blue: 0.83)
+    private let sideMaterial  = Color(red: 0.62, green: 0.64, blue: 0.68)
+    private let backMaterial  = Color(red: 0.55, green: 0.57, blue: 0.61)
+    private let screenMaterial = Color(red: 0.16, green: 0.42, blue: 0.85)
+    private let edgeColor     = Color(red: 0.30, green: 0.32, blue: 0.36)
 
     var body: some View {
         Canvas { ctx, size in
-            let origin = CGPoint(x: size.width / 2, y: size.height * 0.60)
-            let scale = min(size.width, size.height) / 330.0
+            let origin = CGPoint(x: size.width / 2, y: size.height * 0.58)
+            let scale = min(size.width, size.height) / 420.0
             draw(ctx: ctx, origin: origin, scale: scale)
         }
         .frame(minWidth: 240, minHeight: 260)
@@ -37,110 +51,175 @@ struct MacBookModelView: View {
         let m = orientation.rotationMatrix
         let ce = cos(cameraElevation), se = sin(cameraElevation)
 
-        // base frame -> world (attitude) -> camera -> screen
-        func project(_ p: Vec3) -> CGPoint {
-            let wx = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z
-            let wy = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z
-            let wz = m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z
-            let sx = wx
-            let sy = wy * se + wz * ce
-            return CGPoint(x: origin.x + CGFloat(sx) * scale,
-                           y: origin.y - CGFloat(sy) * scale)
+        // The attitude maps base-frame vectors into the world. In WORLD mode the
+        // camera looks at the world, so we apply m. In DEVICE mode the camera is
+        // bolted to the laptop, so we skip m and instead map world geometry back
+        // into the base frame.
+        func viewMatrix(_ p: Vec3) -> (x: Double, y: Double, z: Double) {
+            if worldMode {
+                let wx = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z
+                let wy = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z
+                let wz = m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z
+                return (wx, wy, wz)
+            }
+            return (p.x, p.y, p.z)
         }
 
-        func depth(_ p: Vec3) -> Double {
-            let wx = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z
-            let wy = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z
-            let wz = m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z
-            return wy * ce - wz * se     // larger = further from camera
+        /// Maps a point given in WORLD coordinates into the frame the camera uses.
+        func worldToView(_ w: Vec3) -> (x: Double, y: Double, z: Double) {
+            if worldMode { return (w.x, w.y, w.z) }
+            // Device mode: world -> base = mᵀ · w
+            let x = m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z
+            let y = m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z
+            let z = m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z
+            return (x, y, z)
         }
 
-        func path(_ pts: [CGPoint]) -> Path {
-            Path { p in
-                p.move(to: pts[0])
-                for q in pts.dropFirst() { p.addLine(to: q) }
-                p.closeSubpath()
+        func project(_ v: (x: Double, y: Double, z: Double)) -> CGPoint {
+            let sy = v.y * se + v.z * ce
+            let depth = v.y * ce - v.z * se
+            // Mild perspective so nearer parts are slightly larger.
+            let persp = 2600.0 / (2600.0 + depth)
+            return CGPoint(x: origin.x + CGFloat(v.x * persp) * scale,
+                           y: origin.y - CGFloat(sy * persp) * scale)
+        }
+
+        func projectBase(_ p: Vec3) -> CGPoint { project(viewMatrix(p)) }
+
+        func depthOf(_ p: Vec3) -> Double {
+            let v = viewMatrix(p)
+            return v.y * ce - v.z * se
+        }
+
+        func polygon(_ pts: [CGPoint]) -> Path {
+            Path { q in
+                q.move(to: pts[0])
+                for r in pts.dropFirst() { q.addLine(to: r) }
+                q.closeSubpath()
             }
         }
 
-        // Faces of a slab given 8 corners in the model's index order:
-        // 0..3 bottom (z−), 4..7 top (z+), each ring ordered (−−, +−, ++, −+)
-        func slabFaces(_ c: [Vec3]) -> [[Int]] {
-            [
-                [0, 1, 2, 3],   // bottom
-                [4, 5, 6, 7],   // top
-                [0, 1, 5, 4],   // front
-                [1, 2, 6, 5],   // right
-                [2, 3, 7, 6],   // back
-                [3, 0, 4, 7],   // left
+        // ── World grid ────────────────────────────────────────────────────────
+        // Drawn on the world z = 0 plane (the desk). Cheap, but it is what makes
+        // "where is the laptop in space" legible at all.
+        var i = -gridHalf
+        while i <= gridHalf {
+            for axis in 0..<2 {
+                let a: Vec3 = axis == 0
+                    ? Vec3(x: i, y: -gridHalf, z: 0)
+                    : Vec3(x: -gridHalf, y: i, z: 0)
+                let b: Vec3 = axis == 0
+                    ? Vec3(x: i, y: gridHalf, z: 0)
+                    : Vec3(x: gridHalf, y: i, z: 0)
+                var line = Path()
+                line.move(to: project(worldToView(a)))
+                line.addLine(to: project(worldToView(b)))
+                let isAxis = abs(i) < 0.001
+                ctx.stroke(line, with: .color(Color.secondary.opacity(isAxis ? 0.55 : 0.18)),
+                           lineWidth: isAxis ? 1.6 : 1)
+            }
+            i += gridStep
+        }
+
+        // ── Solids ────────────────────────────────────────────────────────────
+        struct Face {
+            let pts: [Vec3]
+            let depth: Double
+            let fill: Color
+            let isPanel: Bool
+        }
+
+        func faces(for corners: [Vec3], top: Color, side: Color, back: Color) -> [Face] {
+            // Ring order from Geometry.swift: 0..3 bottom, 4..7 top
+            let idx: [(Int, Int, Int, Int, Color)] = [
+                (0, 1, 2, 3, side),   // bottom
+                (4, 5, 6, 7, top),    // top
+                (0, 1, 5, 4, back),   // front edge
+                (1, 2, 6, 5, side),   // right
+                (2, 3, 7, 6, back),   // back edge
+                (3, 0, 4, 7, side),   // left
             ]
+            return idx.map { q in
+                let pts = [corners[q.0], corners[q.1], corners[q.2], corners[q.3]]
+                let d = pts.map(depthOf).reduce(0, +) / 4
+                return Face(pts: pts, depth: d, fill: q.4, isPanel: false)
+            }
         }
 
-        struct Face { let pts: [Vec3]; let depth: Double; let fill: Color; let stroke: Color }
+        var all: [Face] = []
+        all += faces(for: MacBookModel.baseCorners(),
+                     top: topMaterial, side: sideMaterial, back: backMaterial)
+        all += faces(for: MacBookModel.lidCorners(angleDegrees: lidAngle),
+                     top: backMaterial, side: sideMaterial, back: topMaterial)
 
-        var faces: [Face] = []
-
-        // ── Base ──
-        let base = MacBookModel.baseCorners()
-        let baseFill = Color(nsColor: .controlBackgroundColor)
-        for f in slabFaces(base) {
-            let pts = f.map { base[$0] }
-            let d = pts.map(depth).reduce(0, +) / 4
-            faces.append(Face(pts: pts, depth: d,
-                              fill: baseFill,
-                              stroke: Color.accentColor.opacity(0.55)))
+        // Painter's algorithm: farthest first.
+        all.sort { $0.depth > $1.depth }
+        for f in all {
+            let p = polygon(f.pts.map(projectBase))
+            ctx.fill(p, with: .color(f.fill))
+            ctx.stroke(p, with: .color(edgeColor.opacity(0.75)), lineWidth: 1)
         }
 
-        // ── Lid ──
-        let lid = MacBookModel.lidCorners(angleDegrees: lidAngle)
-        let lidFill = Color(nsColor: .controlBackgroundColor)
-        for f in slabFaces(lid) {
-            let pts = f.map { lid[$0] }
-            let d = pts.map(depth).reduce(0, +) / 4
-            faces.append(Face(pts: pts, depth: d,
-                              fill: lidFill,
-                              stroke: Color.accentColor.opacity(0.55)))
-        }
-
-        // Painter's algorithm: far first.
-        faces.sort { $0.depth > $1.depth }
-        for face in faces {
-            let p = path(face.pts.map(project))
-            ctx.fill(p, with: .color(face.fill))
-            ctx.stroke(p, with: .color(face.stroke), lineWidth: 1.2)
-        }
-
-        // ── Active display panel on the lid ──
+        // ── Display panel on the lid ───────────────────────────────────────────
         let panel = MacBookModel.displayCorners(angleDegrees: lidAngle)
-        let panelPath = path(panel.map(project))
-        ctx.fill(panelPath, with: .color(Color.accentColor.opacity(0.55)))
-        ctx.stroke(panelPath, with: .color(Color.accentColor.opacity(0.95)), lineWidth: 1.5)
+        let panelPath = polygon(panel.map(projectBase))
+        ctx.fill(panelPath, with: .color(screenMaterial))
+        ctx.stroke(panelPath, with: .color(Color.white.opacity(0.35)), lineWidth: 1)
+        // A dark stripe so the screen reads as glass rather than a flat card.
+        var notch = Path()
+        let a = panel[2], b = panel[3]
+        let mid = Vec3(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2)
+        let toNotch = Vec3(x: (mid.x - a.x) * 0.18, y: (mid.y - a.y) * 0.18, z: (mid.z - a.z) * 0.18)
+        let nA = Vec3(x: mid.x - toNotch.x, y: mid.y - toNotch.y, z: mid.z - toNotch.z)
+        let nB = Vec3(x: mid.x + toNotch.x, y: mid.y + toNotch.y, z: mid.z + toNotch.z)
+        notch.move(to: projectBase(nA))
+        notch.addLine(to: projectBase(nB))
+        ctx.stroke(notch, with: .color(Color.black.opacity(0.55)), lineWidth: 4)
 
-        // ── Hinge axis ──
+        // ── Hinge axis ────────────────────────────────────────────────────────
         let hinge = MacBookModel.hingeOrigin
         let hw = MacBookModel.bodyWidth / 2
         var hingePath = Path()
-        hingePath.move(to: project(Vec3(x: -hw, y: hinge.y, z: hinge.z)))
-        hingePath.addLine(to: project(Vec3(x: hw, y: hinge.y, z: hinge.z)))
+        hingePath.move(to: projectBase(Vec3(x: -hw, y: hinge.y, z: hinge.z)))
+        hingePath.addLine(to: projectBase(Vec3(x: hw, y: hinge.y, z: hinge.z)))
         ctx.stroke(hingePath, with: .color(Color.orange), lineWidth: 3)
 
-        // ── Gravity ──
-        // World-down expressed in the base frame is simply −z (because the
-        // attitude matrix maps base→world, so m^T·(world-down) = (0,0,−1)).
+        // ── Gravity ───────────────────────────────────────────────────────────
+        // World-down is −z in world; in the base frame that is mᵀ·(0,0,−1).
+        let gBase: Vec3
+        if worldMode {
+            gBase = Vec3(x: 0, y: 0, z: -1)
+        } else {
+            gBase = Vec3(x: -m[2][0], y: -m[2][1], z: -m[2][2])
+        }
+        // Arrow drawn at a fixed screen length so it stays readable at any
+        // attitude; direction is what carries the information.
+        let gOrigin = Vec3(x: 0, y: 0, z: 40)
+        let gTip = Vec3(x: gBase.x * 200, y: gBase.y * 200, z: gBase.z * 200 + 40)
+        let pa = projectBase(gOrigin)
+        let pb = projectBase(gTip)
+        let rawDx = pb.x - pa.x, rawDy = pb.y - pa.y
+        let rawLen = max((rawDx * rawDx + rawDy * rawDy).squareRoot(), 0.001)
+        let ux = rawDx / rawLen, uy = rawDy / rawLen
+        let arrowLen: CGFloat = 58
+        let tip = CGPoint(x: pa.x + ux * arrowLen, y: pa.y + uy * arrowLen)
         var g = Path()
-        g.move(to: project(Vec3()))
-        g.addLine(to: project(Vec3(x: 0, y: 0, z: -150)))
-        ctx.stroke(g, with: .color(Color.green), lineWidth: 2.2)
-        // Small arrowhead so the direction is unmistakable.
-        let tip = project(Vec3(x: 0, y: 0, z: -150))
-        let before = project(Vec3(x: 0, y: 0, z: -128))
+        g.move(to: pa)
+        g.addLine(to: tip)
+        ctx.stroke(g, with: .color(Color.green), lineWidth: 2.6)
+
+        let perpX = -uy, perpY = ux
         var head = Path()
         head.move(to: tip)
-        head.addLine(to: CGPoint(x: before.x - 5, y: before.y))
+        head.addLine(to: CGPoint(x: tip.x - ux * 12 + perpX * 6, y: tip.y - uy * 12 + perpY * 6))
         head.move(to: tip)
-        head.addLine(to: CGPoint(x: before.x + 5, y: before.y))
-        ctx.stroke(head, with: .color(Color.green), lineWidth: 2.2)
+        head.addLine(to: CGPoint(x: tip.x - ux * 12 - perpX * 6, y: tip.y - uy * 12 - perpY * 6))
+        ctx.stroke(head, with: .color(Color.green), lineWidth: 2.6)
 
+        // ── Origin marker ─────────────────────────────────────────────────────
+        let o = projectBase(Vec3())
+        ctx.fill(Path(ellipseIn: CGRect(x: o.x - 3, y: o.y - 3, width: 6, height: 6)),
+                 with: .color(Color.orange))
     }
 }
 
@@ -234,8 +313,9 @@ struct ContentView: View {
     private var devicePane: some View {
         VStack(spacing: 8) {
             MacBookModelView(orientation: model.orientation,
-                             lidAngle: model.lidAngle ?? 105)
-            Text("orange = hinge · blue = display panel · green = gravity")
+                             lidAngle: model.lidAngle ?? 105,
+                             worldMode: model.worldMode)
+            Text("orange = hinge · blue = display · green = gravity")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.secondary)
         }
@@ -313,6 +393,11 @@ struct ContentView: View {
                     .foregroundStyle(Color.secondary)
             }
             Spacer()
+            Button(model.worldMode ? "World" : "Device") { model.worldMode.toggle() }
+                .controlSize(.small)
+                .help(model.worldMode
+                      ? "Camera fixed to the desk: the laptop moves and tilts"
+                      : "Camera fixed to the laptop: the world swings around it")
             Button("Recalibrate") { model.recalibrate() }
                 .controlSize(.small)
             Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -359,6 +444,7 @@ final class IMUViewModel: ObservableObject {
     @Published var yaw: Double = 0
     @Published var temperature: Double = 0
     @Published var lidAngle: Double? = nil
+    @Published var worldMode = false
     @Published var accelCount = 0
     @Published var gyroCount = 0
     @Published var stateText = "idle"
