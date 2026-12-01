@@ -297,6 +297,7 @@ struct IMUReading {
     var bias = Vec3()
     var lidAngle: Double? = nil
     var odometry = OdometrySample()
+    var trail: [Vec3] = []
     var lastUpdate = Date()
 }
 
@@ -416,6 +417,7 @@ final class IMUStream {
         // The lid is independent of the IMU stream and is polled, so read it here.
         snapshot.lidAngle = lid.readAngle()
         snapshot.odometry = odometry.current
+        snapshot.trail = odometry.trail
         return snapshot
     }
 
@@ -604,6 +606,7 @@ final class IMUStream {
                         orientation: reading.orientation,
                         now: now)
         reading.odometry = odometry.current
+        reading.trail = odometry.trail
         reading.lastUpdate = Date()
         accelTrace.append(reading.accel.magnitude)
         gyroTrace.append(reading.gyro.magnitude)

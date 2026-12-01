@@ -32,6 +32,7 @@ struct MacBookModelView: View {
     let orientation: Quaternion
     let lidAngle: Double
     let mode: AnchorMode
+    let trail: [Vec3]
 
     private let cameraElevation = 0.55      // radians above horizontal
     private let gridHalf: Double = 300      // mm
@@ -160,6 +161,26 @@ struct MacBookModelView: View {
                            lineWidth: isAxis ? 1.6 : 1)
             }
             i += gridStep
+        }
+
+        // ── Displacement trail ────────────────────────────────────────────────
+        // Positions are world metres relative to the last rest anchor; the model
+        // is in millimetres, so scale by 1000. Drawn before the solids so the
+        // laptop sits on top of it.
+        if trail.count > 1 {
+            var path = Path()
+            for (i, p) in trail.enumerated() {
+                let pt = project(worldToView(Vec3(x: p.x * 1000, y: p.y * 1000, z: 0)))
+                if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+            }
+            ctx.stroke(path, with: .color(Color.orange.opacity(0.85)), lineWidth: 2)
+
+            // Mark the current offset with a filled dot.
+            if let last = trail.last {
+                let pt = project(worldToView(Vec3(x: last.x * 1000, y: last.y * 1000, z: 0)))
+                ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8)),
+                         with: .color(Color.orange))
+            }
         }
 
         // ── Solids ────────────────────────────────────────────────────────────
@@ -377,7 +398,8 @@ struct ContentView: View {
         VStack(spacing: 8) {
             MacBookModelView(orientation: model.orientation,
                              lidAngle: model.lidAngle ?? 105,
-                             mode: model.anchorMode)
+                             mode: model.anchorMode,
+                             trail: model.trail)
             Text("orange = hinge · blue = display · green = gravity")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.secondary)
@@ -532,6 +554,7 @@ final class IMUViewModel: ObservableObject {
     @Published var anchorMode: AnchorMode = .device
     @Published var displayPose: DisplayPose? = nil
     @Published var odometry = OdometrySample()
+    @Published var trail: [Vec3] = []
     @Published var accelCount = 0
     @Published var gyroCount = 0
     @Published var stateText = "idle"
@@ -651,6 +674,7 @@ final class IMUViewModel: ObservableObject {
         temperature = reading.temperature
         lidAngle = reading.lidAngle
         odometry = reading.odometry
+        trail = reading.trail
         if let lid = reading.lidAngle, reading.accelCount > 0 {
             displayPose = DisplayPose.compute(orientation: reading.orientation, lidAngle: lid)
         }

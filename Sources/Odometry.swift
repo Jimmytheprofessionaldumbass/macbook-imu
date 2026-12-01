@@ -80,6 +80,11 @@ final class Odometry {
     private var lastAccelTime: Double?
     private var sample = OdometrySample()
 
+    /// Recent positions since the last re-anchor, for the visualizer trail.
+    /// World metres, oldest first.
+    private(set) var trail: [Vec3] = []
+    private var trailTick = 0
+
     var current: OdometrySample { sample }
 
     /// Feed one IMU sample. `gravityWorld` is the unit vector pointing down in
@@ -125,6 +130,7 @@ final class Odometry {
                 position = .zero
                 burstPeak = 0
                 moving = false
+                trail.removeAll()
             }
         } else {
             stillSeconds = 0
@@ -139,6 +145,11 @@ final class Odometry {
             if s > maxSpeed { velocity = velocity.scaled(maxSpeed / s) }
             position = position + velocity.scaled(dt)
             burstPeak = max(burstPeak, position.magnitude)
+            trailTick += 1
+            if trailTick % 4 == 0 {                 // ~50 Hz, plenty for a trail
+                trail.append(position)
+                if trail.count > 400 { trail.removeFirst() }
+            }
         }
 
         sample = OdometrySample(
@@ -161,6 +172,8 @@ final class Odometry {
         bursts = 0
         lastBurstDistance = 0
         lastAccelTime = nil
+        trail.removeAll()
+        trailTick = 0
         sample = OdometrySample()
     }
 }

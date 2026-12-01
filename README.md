@@ -32,6 +32,28 @@ axis, and a gravity arrow, on a world grid. Two camera modes:
   reference, which is what you want when checking that the reading is *true*.
 - **Device** — camera bolted to the laptop. The world swings around it, which keeps the
   shape readable at any attitude.
+- **Display** — camera bolted to the screen panel, so the panel is the origin and the
+  rest of the machine swings around it.
+
+### Displacement (ZUPT odometry)
+
+The accelerometer is integrated into displacement, but **only while the device is
+actually moving**. When it is still, velocity is clamped to zero and the origin is
+re-anchored (`Odometry.swift`).
+
+Why that matters: double integration drifts as t², so an unbounded integrator would
+run away. Gating it means each motion burst starts from a known-zero state and error
+never compounds. The laptop moving across a desk becomes a series of "moved 12 cm"
+gestures instead of one ever-drifting track.
+
+**A trap worth knowing:** stillness cannot be detected with `|a| ≈ 1 g`. A horizontal
+push is perpendicular to gravity, so 0.12 g sideways only moves `|a|` from 1.000 to
+1.007 g — completely invisible to that test. The working signal is the **residual after
+gravity is removed** (~0.2 m/s² threshold) plus a near-zero gyro.
+
+Verified offline on synthetic input: a 0.12 g push for 0.5 s registers **9.4 cm**,
+peaks at 14.7 cm, then re-anchors to exactly 0; 90 °/s of pure rotation produces no
+translation at all.
 
 ### Display pose
 
