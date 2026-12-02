@@ -33,6 +33,8 @@ struct MacBookModelView: View {
     let lidAngle: Double
     let mode: AnchorMode
     let trail: [Vec3]
+    /// Displacement from the last rest anchor, in millimetres (world axes).
+    let worldOffset: Vec3
 
     private let cameraElevation = 0.55      // radians above horizontal
     private let gridHalf: Double = 300      // mm
@@ -83,39 +85,39 @@ struct MacBookModelView: View {
             return Vec3(x: dot(d, ex), y: dot(d, ey), z: dot(d, ez))
         }
 
-        func viewMatrix(_ p: Vec3) -> (x: Double, y: Double, z: Double) {
+        // ── Camera model ──────────────────────────────────────────────────────
+        // Two camera anchors behave differently under translation:
+        //   World   — the camera is on the desk, so the laptop slides across a
+        //             fixed grid. This is where displacement is visible.
+        //   Device  — the camera is bolted to the laptop, so the laptop stays put
+        //             and the world (grid) slides instead.
+        //   Display — same, but anchored to the screen panel.
+        // Expressed by subtracting the offset from world points in the moving
+        // anchors: the laptop and camera then travel together.
+        let cameraOffset: Vec3 = (mode == .world) ? Vec3() : worldOffset
+
+        /// World point -> the frame the camera projects from.
+        func toCamera(_ w: Vec3) -> (x: Double, y: Double, z: Double) {
+            let d = w - cameraOffset
             switch mode {
             case .world:
-                return (m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z,
-                        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z,
-                        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z)
-            case .device:
-                return (p.x, p.y, p.z)
-            case .display:
-                let d = toDisplay(p)
                 return (d.x, d.y, d.z)
+            case .device:
+                // world -> base is mᵀ·d
+                return (m[0][0] * d.x + m[1][0] * d.y + m[2][0] * d.z,
+                        m[0][1] * d.x + m[1][1] * d.y + m[2][1] * d.z,
+                        m[0][2] * d.x + m[1][2] * d.y + m[2][2] * d.z)
+            case .display:
+                let b = Vec3(x: m[0][0] * d.x + m[1][0] * d.y + m[2][0] * d.z,
+                             y: m[0][1] * d.x + m[1][1] * d.y + m[2][1] * d.z,
+                             z: m[0][2] * d.x + m[1][2] * d.y + m[2][2] * d.z)
+                let dsp = toDisplay(b)
+                return (dsp.x, dsp.y, dsp.z)
             }
         }
 
-        /// Maps a WORLD point into the frame the camera uses.
-        func worldToView(_ w: Vec3) -> (x: Double, y: Double, z: Double) {
-            switch mode {
-            case .world:
-                return (w.x, w.y, w.z)
-            case .device:
-                // world -> base is mᵀ·w
-                return (m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z,
-                        m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z,
-                        m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z)
-            case .display:
-                // world -> base -> display
-                let b = Vec3(x: m[0][0] * w.x + m[1][0] * w.y + m[2][0] * w.z,
-                             y: m[0][1] * w.x + m[1][1] * w.y + m[2][1] * w.z,
-                             z: m[0][2] * w.x + m[1][2] * w.y + m[2][2] * w.z)
-                let d = toDisplay(b)
-                return (d.x, d.y, d.z)
-            }
-        }
+        /// A point given in WORLD coordinates.
+        func worldToView(_ w: Vec3) -> (x: Double, y: Double, z: Double) { toCamera(w) }
 
         func project(_ v: (x: Double, y: Double, z: Double)) -> CGPoint {
             let sy = v.y * se + v.z * ce
@@ -126,10 +128,23 @@ struct MacBookModelView: View {
                            y: origin.y - CGFloat(sy * persp) * scale)
         }
 
-        func projectBase(_ p: Vec3) -> CGPoint { project(viewMatrix(p)) }
+        /// Base-frame point -> world (rotation + displacement) -> camera.
+        func projectBase(_ p: Vec3) -> CGPoint {
+            let w = Vec3(
+                x: m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + worldOffset.x,
+                y: m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + worldOffset.y,
+                z: m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + worldOffset.z
+            )
+            return project(toCamera(w))
+        }
 
         func depthOf(_ p: Vec3) -> Double {
-            let v = viewMatrix(p)
+            let w = Vec3(
+                x: m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + worldOffset.x,
+                y: m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + worldOffset.y,
+                z: m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + worldOffset.z
+            )
+            let v = toCamera(w)
             return v.y * ce - v.z * se
         }
 
@@ -403,7 +418,10 @@ struct ContentView: View {
             MacBookModelView(orientation: model.orientation,
                              lidAngle: model.lidAngle ?? 105,
                              mode: model.anchorMode,
-                             trail: model.trail)
+                             trail: model.trail,
+                             worldOffset: Vec3(x: model.odometry.position.x * 1000,
+                                               y: model.odometry.position.y * 1000,
+                                               z: 0))
             Text("orange = hinge · blue = display · green = gravity")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.secondary)

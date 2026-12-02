@@ -55,6 +55,18 @@ Verified offline on synthetic input: a 0.12 g push for 0.5 s registers **9.4 cm*
 peaks at 14.7 cm, then re-anchors to exactly 0; 90 °/s of pure rotation produces no
 translation at all.
 
+### The model moves
+
+Displacement from the odometry is applied to the rendered model in world space:
+
+- **World** mode — the camera sits on the desk, so the laptop **slides across a fixed
+  grid**. This is where movement is actually visible.
+- **Device / Display** modes — the camera travels with the machine, so the *world* moves
+  instead and the laptop stays put (which keeps it readable while it moves).
+
+So a push followed by a pause shows the laptop displaced on the grid, holding there,
+and only returning to the origin after a sustained 5 s rest.
+
 ### Display pose
 
 The panel's position is computed as an exact rigid-body transform
