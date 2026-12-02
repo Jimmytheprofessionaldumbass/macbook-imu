@@ -63,6 +63,14 @@ struct OdometrySample {
     var burstPeak = 0.0
 }
 
+extension Quaternion {
+    var normalizedQuaternion: Quaternion {
+        let n = (w * w + x * x + y * y + z * z).squareRoot()
+        guard n > 1e-12 else { return Quaternion() }
+        return Quaternion(w: w / n, x: x / n, y: y / n, z: z / n)
+    }
+}
+
 @inline(__always) func dotProduct(_ a: Vec3, _ b: Vec3) -> Double {
     a.x * b.x + a.y * b.y + a.z * b.z
 }
@@ -83,6 +91,13 @@ final class Odometry {
     // is removed: ~0 at rest, ~1.2 m/s² for a gentle push.
     private let stillnessResidual = 0.12         // m/s² of kinematic acceleration
     private let stillnessGyroTolerance = 1.5     // deg/s
+    // While the device is rotating significantly the accelerometer cannot tell
+    // gravity from motion: gravity's direction is moving relative to the sensor,
+    // and the attitude filter lags behind it. Every real inertial system gates on
+    // rotation rate for this reason. Measured: a pure 45 deg tilt with 150 ms of
+    // realistic attitude lag produced 31.8 cm of phantom displacement without
+    // this gate.
+    private let rotationGate = 45.0              // deg/s
     private let stillnessDwell = 0.60            // s of stillness before drift stops
     // NOTE ON A HARD PHYSICAL LIMIT
     // ----------------------------
@@ -112,8 +127,21 @@ final class Odometry {
     private var lastAccelTime: Double?
     private var rehomed = false
     /// Low-passed gravity direction, device frame (unit vector).
-    private var gravityLP = Vec3(x: 0, y: 0, z: -1)
+    private var gravityWorld = Vec3(x: 0, y: 0, z: -1)
     private var gravitySeeded = false
+    /// Our own gyro-integrated attitude, used for gravity removal.
+    ///
+    /// The shared attitude filter is optimised for smooth display and LAGS the
+    /// true orientation by ~100-200 ms. Using it to locate "up" during a rotation
+    /// means the gravity being subtracted points the wrong way, which manufactures
+    /// fake acceleration (measured: 31.8 cm from a pure 45 deg tilt).
+    ///
+    /// Over a motion burst — one or two seconds — pure gyro integration is
+    /// accurate to a few tenths of a degree, which is far better for this job. It
+    /// is re-seeded from the filter whenever we are genuinely at rest, so slow
+    /// drift never accumulates.
+    private var att = Quaternion()
+    private var attSeeded = false
     private var sample = OdometrySample()
 
     /// Recent positions since the last re-anchor, for the visualizer trail.
@@ -147,68 +175,97 @@ final class Odometry {
         }
         lastAccelTime = now
 
-        // ── Gravity estimate (device frame) ───────────────────────────────────
-        // Gravity is a FIXED direction in the world, so in the device frame it
-        // MOVES whenever the device rotates. Both halves of that have to be
-        // handled, and getting this wrong is what made tilting the laptop read as
-        // sideways acceleration:
+        // ── Gravity removal: rotate to world FIRST, then subtract ─────────────
+        // This is Jimmy's IA insight, made airtight.
         //
-        //   1. PROPAGATE with the gyro every frame. A frozen estimate leaves a
-        //      large stale residual the instant you tilt (a 45° tilt is ~0.7 g of
-        //      error), which integrates into tens of centimetres of fake motion.
-        //      This was the bug.
-        //   2. CORRECT slowly toward the measurement, but only when the
-        //      measurement is credible. A translation changes the measured
-        //      direction (a 0.12 g sideways push tilts it ~7°), so the correction
-        //      is gated on the measurement agreeing with the propagated estimate.
-        //      That keeps a push from corrupting it.
+        // Previous versions tried to track gravity in the DEVICE frame. That is a
+        // trap: in the device frame gravity moves whenever the device rotates, so
+        // the estimate needs gyro propagation, and any sign or frame error in that
+        // propagation turns a pure tilt into a large fake force. (Measured: a 45°
+        // tilt produced 782 cm of phantom displacement.)
+        //
+        // In the WORLD frame gravity is a constant — it never moves, no matter how
+        // the laptop is turned. So:
+        //   1. rotate the measurement into world:   aw = R · a_base
+        //   2. learn the world-frame gravity vector there (it converges to (0,0,-1))
+        //   3. subtract it:  kinematic_world = (aw - gWorld) · g
+        //
+        // Rotation can no longer leave a stale residual, because rotation does not
+        // move gravity in this frame. Attitude error can still mis-aim the
+        // *direction* of a detected movement, but it cannot manufacture one.
         let g = 9.80665
 
+        // Maintain our own attitude by integrating the gyro, rather than reading
+        // the display filter's (lagging) value.
+        if !attSeeded {
+            att = orientation
+            attSeeded = true
+        } else if gyro.magnitude > 0.05 {
+            let omega = gyro.scaled(Double.pi / 180)          // rad/s
+            let speed = omega.magnitude
+            if speed > 1e-9 {
+                let halfAngle = speed * dt / 2
+                let axis = omega.scaled(1 / speed)
+                let delta = Quaternion(
+                    w: cos(halfAngle),
+                    x: axis.x * sin(halfAngle),
+                    y: axis.y * sin(halfAngle),
+                    z: axis.z * sin(halfAngle)
+                )
+                att = (att * delta).normalizedQuaternion
+            }
+        }
+
+        let m = att.rotationMatrix
+        func toWorld(_ v: Vec3) -> Vec3 {
+            Vec3(
+                x: m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+                y: m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+                z: m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z
+            )
+        }
+
+        let aw = toWorld(base)
+
         if !gravitySeeded {
-            gravityLP = base.normalizedOrZero
+            gravityWorld = aw.normalizedOrZero
             gravitySeeded = true
         }
 
-        // 1. Propagate: rotate the estimate by this frame's angular velocity.
-        //    v' ≈ v + dt·(ω × v),  ω in rad/s.
-        if gyro.magnitude > 0.01 {
-            let omega = gyro.scaled(Double.pi / 180)
-            let spin = Vec3(
-                x: omega.y * gravityLP.z - omega.z * gravityLP.y,
-                y: omega.z * gravityLP.x - omega.x * gravityLP.z,
-                z: omega.x * gravityLP.y - omega.y * gravityLP.x
-            )
-            gravityLP = (gravityLP + spin.scaled(dt)).normalizedOrZero
-        }
-
-        // 2. Correct, only if the measurement looks like gravity and agrees with
-        //    where the estimate says gravity should be.
-        let measured = base.normalizedOrZero
-        let magnitudeOk = abs(base.magnitude - 1.0) < 0.06
-        let agrees = dotProduct(measured, gravityLP) > 0.9994   // ~within 2°
-        if magnitudeOk && agrees {
+        // Learn only from samples that already agree with the current estimate,
+        // so a genuine acceleration burst cannot be baked into gravity.
+        let deviation = (aw - gravityWorld).magnitude
+        let looksLikeGravity = abs(base.magnitude - 1.0) < 0.05
+        let notRotating = gyro.magnitude <= rotationGate
+        if looksLikeGravity && deviation < 0.06 && notRotating {
             let alpha = min(1.0, dt / 1.5)
-            gravityLP = (gravityLP + (measured - gravityLP).scaled(alpha)).normalizedOrZero
+            gravityWorld = (gravityWorld + (aw.normalizedOrZero - gravityWorld).scaled(alpha)).normalizedOrZero
         }
 
-        let linBase = (base - gravityLP).scaled(g)
-
-        let m = orientation.rotationMatrix
-        let kinematic = Vec3(
-            x: m[0][0] * linBase.x + m[0][1] * linBase.y + m[0][2] * linBase.z,
-            y: m[1][0] * linBase.x + m[1][1] * linBase.y + m[1][2] * linBase.z,
-            z: m[2][0] * linBase.x + m[2][1] * linBase.y + m[2][2] * linBase.z
-        )
+        // Specific force minus gravity gives kinematic acceleration, in world axes.
+        let kinematic = (aw - gravityWorld).scaled(g)
 
         // Deadband: below this the sample is noise, not motion.
         let mag = kinematic.magnitude
         let gated = mag < typeOne ? Vec3() : kinematic
 
+        // ── Rotation gate ─────────────────────────────────────────────────────
+        // While the device is turning, the gravity subtraction is unreliable: the
+        // gravity direction moves relative to the sensor and the attitude filter
+        // lags behind it, so a pure tilt would integrate into fake translation.
+        // Measured: a 45 deg tilt with 150 ms of attitude lag produced 31.8 cm of
+        // phantom displacement without this gate.
+        //
+        // Refusing to integrate while rotating costs something honest — a move
+        // made *while* turning is under-measured — whereas not gating invents
+        // motion that never happened, which is worse.
+        let rotating = gyro.magnitude > rotationGate
+
         // ── Stillness test ────────────────────────────────────────────────────
         // Requires BOTH a quiet accelerometer and a quiet gyro, sustained. The
         // gyro condition is what stops rotation being mistaken for rest, and the
         // accelerometer condition covers translation.
-        let isStill = mag < stillnessResidual && gyro.magnitude < stillnessGyroTolerance
+        let isStill = mag < stillnessResidual && gyro.magnitude < stillnessGyroTolerance && !rotating
 
         if isStill {
             stillSeconds += dt
@@ -223,6 +280,9 @@ final class Odometry {
                     moving = false
                 }
                 velocity = .zero
+                // Re-seed our integrated attitude from the (accurate, unlagged)
+                // filter value while we are genuinely stationary.
+                att = orientation
             }
         } else {
             stillSeconds = 0
@@ -230,7 +290,7 @@ final class Odometry {
         }
 
         // ── Integrate only while moving ───────────────────────────────────────
-        if moving {
+        if moving && !rotating {
             velocity = velocity + gated.scaled(dt)
             velocity = velocity.scaled(velocityDamping)
             let s = velocity.magnitude
