@@ -63,6 +63,10 @@ struct OdometrySample {
     var burstPeak = 0.0
 }
 
+@inline(__always) func dotProduct(_ a: Vec3, _ b: Vec3) -> Double {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
 extension Vec3 {
     var normalizedOrZero: Vec3 {
         let m = magnitude
@@ -144,37 +148,50 @@ final class Odometry {
         lastAccelTime = now
 
         // ── Gravity estimate (device frame) ───────────────────────────────────
-        // Seeded once, then tracked slowly — and ONLY while the device is
-        // confirmed quiet.
+        // Gravity is a FIXED direction in the world, so in the device frame it
+        // MOVES whenever the device rotates. Both halves of that have to be
+        // handled, and getting this wrong is what made tilting the laptop read as
+        // sideways acceleration:
         //
-        // This is the subtle part. If gravity is learned whenever |a| ≈ 1 g, then
-        // a sideways push (which barely changes |a|!) is absorbed into the
-        // estimate. The estimate becomes tilted, and when the push ends the
-        // residual points backwards — which integrates into motion in the
-        // OPPOSITE direction. That was a real, visible bug.
-        //
-        // So gravity is only updated while we believe we are at rest, which is
-        // self-consistent: a quiet sample supports the current estimate, and
-        // anything else leaves it alone.
+        //   1. PROPAGATE with the gyro every frame. A frozen estimate leaves a
+        //      large stale residual the instant you tilt (a 45° tilt is ~0.7 g of
+        //      error), which integrates into tens of centimetres of fake motion.
+        //      This was the bug.
+        //   2. CORRECT slowly toward the measurement, but only when the
+        //      measurement is credible. A translation changes the measured
+        //      direction (a 0.12 g sideways push tilts it ~7°), so the correction
+        //      is gated on the measurement agreeing with the propagated estimate.
+        //      That keeps a push from corrupting it.
         let g = 9.80665
-        var linBase = (base - gravityLP).scaled(g)
 
         if !gravitySeeded {
             gravityLP = base.normalizedOrZero
             gravitySeeded = true
-            linBase = (base - gravityLP).scaled(g)
-        } else {
-            let residualSmall = linBase.magnitude < stillnessResidual
-            let gyroQuiet = gyro.magnitude < stillnessGyroTolerance
-            let consistentWithGravity = abs(base.magnitude - 1.0) < 0.05
-            if residualSmall && gyroQuiet && consistentWithGravity {
-                // ~2 s time constant: slow enough to be stable, fast enough to
-                // follow the thermal wander of the sensor.
-                let alpha = min(1.0, dt / 2.0)
-                gravityLP = (gravityLP + (base.normalizedOrZero - gravityLP).scaled(alpha)).normalizedOrZero
-                linBase = (base - gravityLP).scaled(g)
-            }
         }
+
+        // 1. Propagate: rotate the estimate by this frame's angular velocity.
+        //    v' ≈ v + dt·(ω × v),  ω in rad/s.
+        if gyro.magnitude > 0.01 {
+            let omega = gyro.scaled(Double.pi / 180)
+            let spin = Vec3(
+                x: omega.y * gravityLP.z - omega.z * gravityLP.y,
+                y: omega.z * gravityLP.x - omega.x * gravityLP.z,
+                z: omega.x * gravityLP.y - omega.y * gravityLP.x
+            )
+            gravityLP = (gravityLP + spin.scaled(dt)).normalizedOrZero
+        }
+
+        // 2. Correct, only if the measurement looks like gravity and agrees with
+        //    where the estimate says gravity should be.
+        let measured = base.normalizedOrZero
+        let magnitudeOk = abs(base.magnitude - 1.0) < 0.06
+        let agrees = dotProduct(measured, gravityLP) > 0.9994   // ~within 2°
+        if magnitudeOk && agrees {
+            let alpha = min(1.0, dt / 1.5)
+            gravityLP = (gravityLP + (measured - gravityLP).scaled(alpha)).normalizedOrZero
+        }
+
+        let linBase = (base - gravityLP).scaled(g)
 
         let m = orientation.rotationMatrix
         let kinematic = Vec3(
