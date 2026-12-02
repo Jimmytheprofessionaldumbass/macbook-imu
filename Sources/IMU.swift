@@ -432,6 +432,15 @@ final class IMUStream {
         return snapshot
     }
 
+    /// Forget accumulated displacement: re-anchor the odometry at the origin.
+    func zeroDisplacement() {
+        lock.lock()
+        odometry.zeroPosition()
+        reading.odometry = odometry.current
+        reading.trail = odometry.trail
+        lock.unlock()
+    }
+
     /// Re-zero the attitude and re-measure the gyro bias.
     func recalibrate() {
         lock.lock()

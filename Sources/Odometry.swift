@@ -63,19 +63,37 @@ struct OdometrySample {
     var burstPeak = 0.0
 }
 
+extension Vec3 {
+    var normalizedOrZero: Vec3 {
+        let m = magnitude
+        guard m > 1e-6 else { return .zero }
+        return scaled(1 / m)
+    }
+}
+
 final class Odometry {
     // Tuning. All in SI units (m, s, m/s²).
     // A horizontal push barely changes |a| — it is perpendicular to gravity, so
     // 0.12 g sideways only moves |a| from 1.000 to 1.007 g. |a| is therefore a
     // poor motion test. The meaningful signal is the residual left after gravity
     // is removed: ~0 at rest, ~1.2 m/s² for a gentle push.
-    private let stillnessResidual = 0.20         // m/s² of kinematic acceleration
-    private let stillnessGyroTolerance = 3.0     // deg/s
-    private let stillnessDwell = 0.25            // s of stillness before the drift stops
-    // Only after this long with NO motion at all does the origin recentre. Short
-    // rests in the middle of a movement must not erase the displacement — that
-    // displacement is the measurement.
-    private let recentreAfter = 5.0              // s of continuous stillness
+    private let stillnessResidual = 0.12         // m/s² of kinematic acceleration
+    private let stillnessGyroTolerance = 1.5     // deg/s
+    private let stillnessDwell = 0.60            // s of stillness before drift stops
+    // NOTE ON A HARD PHYSICAL LIMIT
+    // ----------------------------
+    // An accelerometer cannot distinguish "moving at constant velocity" from
+    // "stopped" — both read zero acceleration. Galileo's point, and it applies
+    // here. During a hand movement the velocity is never truly constant for long
+    // (you accelerate, decelerate, turn), so the rest test almost never latches
+    // mid-move. But if it does latch, the ONLY safe response is to freeze: hold
+    // the position where it is.
+    //
+    // What we must never do is reset the position to zero on a suspected rest —
+    // that is what made the model snap back to the origin (and look like it
+    // reversed direction). There is deliberately NO automatic recentre. Position
+    // holds until the user zeroes it. The drift problem is solved by clamping
+    // VELOCITY, not by erasing position.
     private let typeOne = 0.015                  // degenerate cap on accel noise
     private let velocityDamping = 0.985          // per-sample leak, suppresses runaway
     private let maxSpeed = 6.0                   // m/s sanity clamp
@@ -89,6 +107,9 @@ final class Odometry {
     private var lastBurstDistance = 0.0
     private var lastAccelTime: Double?
     private var rehomed = false
+    /// Low-passed gravity direction, device frame (unit vector).
+    private var gravityLP = Vec3(x: 0, y: 0, z: -1)
+    private var gravitySeeded = false
     private var sample = OdometrySample()
 
     /// Recent positions since the last re-anchor, for the visualizer trail.
@@ -98,8 +119,22 @@ final class Odometry {
 
     var current: OdometrySample { sample }
 
-    /// Feed one IMU sample. `gravityWorld` is the unit vector pointing down in
-    /// world coordinates, used to remove gravity from the measured specific force.
+    /// Feed one IMU sample.
+    ///
+    /// GRAVITY REMOVAL — the important design decision.
+    /// The usual approach is "rotate the acceleration into world frame using the
+    /// attitude filter, then subtract 1 g along world-up". That is fragile: the
+    /// attitude comes from a complementary filter with a residual error, and a
+    /// small attitude error *leaks gravity into the horizontal axes*. 1° of error
+    /// is 0.17 m/s² of fake acceleration, which integrates into 17 cm in 10 s.
+    ///
+    /// Instead we use the accelerometer itself as a gravity meter. A low-pass
+    /// filter over the raw acceleration tracks gravity (which is constant in the
+    /// device frame while the device is not rotating) and ignores the short
+    /// translational bursts that carry the actual motion. Subtracting that
+    /// estimate removes gravity almost exactly, and the attitude filter is then
+    /// only used for *orientation*, not for gravity cancellation — so its error
+    /// can no longer inject a fake force.
     func update(accel base: Vec3, gyroDegPerSec gyro: Vec3, orientation: Quaternion, now: Double) {
         // dt from arrival times; clamp so a stall cannot inject a huge step.
         var dt = 1.0 / 200.0
@@ -108,33 +143,63 @@ final class Odometry {
         }
         lastAccelTime = now
 
-        // ── World-frame acceleration ──────────────────────────────────────────
-        // The accelerometer reports specific force: at rest it reads −g, so
-        // adding +1 g along world-up yields zero. R maps base -> world.
-        let m = orientation.rotationMatrix
-        let aw = Vec3(
-            x: m[0][0] * base.x + m[0][1] * base.y + m[0][2] * base.z,
-            y: m[1][0] * base.x + m[1][1] * base.y + m[1][2] * base.z,
-            z: m[2][0] * base.x + m[2][1] * base.y + m[2][2] * base.z
-        )
+        // ── Gravity estimate (device frame) ───────────────────────────────────
+        // Seeded once, then tracked slowly — and ONLY while the device is
+        // confirmed quiet.
+        //
+        // This is the subtle part. If gravity is learned whenever |a| ≈ 1 g, then
+        // a sideways push (which barely changes |a|!) is absorbed into the
+        // estimate. The estimate becomes tilted, and when the push ends the
+        // residual points backwards — which integrates into motion in the
+        // OPPOSITE direction. That was a real, visible bug.
+        //
+        // So gravity is only updated while we believe we are at rest, which is
+        // self-consistent: a quiet sample supports the current estimate, and
+        // anything else leaves it alone.
         let g = 9.80665
-        var kinematic = Vec3(x: aw.x * g, y: aw.y * g, z: aw.z * g + g)
+        var linBase = (base - gravityLP).scaled(g)
+
+        if !gravitySeeded {
+            gravityLP = base.normalizedOrZero
+            gravitySeeded = true
+            linBase = (base - gravityLP).scaled(g)
+        } else {
+            let residualSmall = linBase.magnitude < stillnessResidual
+            let gyroQuiet = gyro.magnitude < stillnessGyroTolerance
+            let consistentWithGravity = abs(base.magnitude - 1.0) < 0.05
+            if residualSmall && gyroQuiet && consistentWithGravity {
+                // ~2 s time constant: slow enough to be stable, fast enough to
+                // follow the thermal wander of the sensor.
+                let alpha = min(1.0, dt / 2.0)
+                gravityLP = (gravityLP + (base.normalizedOrZero - gravityLP).scaled(alpha)).normalizedOrZero
+                linBase = (base - gravityLP).scaled(g)
+            }
+        }
+
+        let m = orientation.rotationMatrix
+        let kinematic = Vec3(
+            x: m[0][0] * linBase.x + m[0][1] * linBase.y + m[0][2] * linBase.z,
+            y: m[1][0] * linBase.x + m[1][1] * linBase.y + m[1][2] * linBase.z,
+            z: m[2][0] * linBase.x + m[2][1] * linBase.y + m[2][2] * linBase.z
+        )
 
         // Deadband: below this the sample is noise, not motion.
         let mag = kinematic.magnitude
-        if mag < typeOne { kinematic = .zero }
+        let gated = mag < typeOne ? Vec3() : kinematic
 
         // ── Stillness test ────────────────────────────────────────────────────
-        let gyroMag = gyro.magnitude
-        let isStill = mag < stillnessResidual && gyroMag < stillnessGyroTolerance
+        // Requires BOTH a quiet accelerometer and a quiet gyro, sustained. The
+        // gyro condition is what stops rotation being mistaken for rest, and the
+        // accelerometer condition covers translation.
+        let isStill = mag < stillnessResidual && gyro.magnitude < stillnessGyroTolerance
 
         if isStill {
             stillSeconds += dt
             if stillSeconds >= stillnessDwell {
-                // Rest stops the DRIFT: the true velocity is zero, so whatever we
-                // integrated into velocity is error. Kill it — this is what keeps
-                // the integrator bounded. Position is deliberately NOT reset here:
-                // the offset we have accumulated is the measurement.
+                // Kill accumulated VELOCITY: at rest the true velocity is zero,
+                // so anything we integrated is error. This is the zero-velocity
+                // update, and it is what keeps the integrator bounded.
+                // Position is never touched here — see the note on the constants.
                 if moving {
                     bursts += 1
                     lastBurstDistance = burstPeak
@@ -142,26 +207,14 @@ final class Odometry {
                 }
                 velocity = .zero
             }
-            if stillSeconds >= recentreAfter {
-                // Only a sustained rest recentres. A pause mid-movement must not
-                // wipe out real displacement, so this needs 5 s of stillness with
-                // no motion at all.
-                if position.magnitude > 0.0005 {
-                    position = .zero
-                    trail.removeAll()
-                    rehomed = true
-                }
-                burstPeak = 0
-            }
         } else {
             stillSeconds = 0
             moving = true
-            rehomed = false
         }
 
         // ── Integrate only while moving ───────────────────────────────────────
         if moving {
-            velocity = velocity + kinematic.scaled(dt)
+            velocity = velocity + gated.scaled(dt)
             velocity = velocity.scaled(velocityDamping)
             let s = velocity.magnitude
             if s > maxSpeed { velocity = velocity.scaled(maxSpeed / s) }
@@ -185,6 +238,29 @@ final class Odometry {
             didRecentre: rehomed,
             stillFor: stillSeconds,
             burstPeak: burstPeak
+        )
+    }
+
+    /// Explicit user action: forget the accumulated displacement and re-anchor.
+    func zeroPosition() {
+        position = .zero
+        velocity = .zero
+        burstPeak = 0
+        trail.removeAll()
+        rehomed = true
+        // Refresh the published sample: `current` is a cached struct, so without
+        // this the UI keeps showing the old offset until the next IMU sample.
+        sample = OdometrySample(
+            position: position,
+            velocity: velocity,
+            acceleration: sample.acceleration,
+            atRest: sample.atRest,
+            restDuration: sample.restDuration,
+            bursts: sample.bursts,
+            lastBurstDistance: sample.lastBurstDistance,
+            didRecentre: true,
+            stillFor: sample.stillFor,
+            burstPeak: 0
         )
     }
 

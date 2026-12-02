@@ -484,8 +484,8 @@ struct ContentView: View {
                         ReadoutRow(label: "state",
                                    value: model.odometryStateText,
                                    tint: model.odometry.atRest ? Color.green : Color.orange)
-                        ReadoutRow(label: "recentre in",
-                                   value: model.odometryRecentreText,
+                        ReadoutRow(label: "zero",
+                                   value: model.odometry.atRest ? "press Zero" : "moving",
                                    tint: Color.secondary)
                         ReadoutRow(label: "bursts", value: "\(model.odometry.bursts)")
                     }
@@ -528,6 +528,9 @@ struct ContentView: View {
             Button(model.anchorMode.rawValue) { model.cycleAnchor() }
                 .controlSize(.small)
                 .help(model.anchorHelp)
+            Button("Zero") { model.zeroDisplacement() }
+                .controlSize(.small)
+                .help("Forget the accumulated displacement and re-anchor at the origin")
             Button("Recalibrate") { model.recalibrate() }
                 .controlSize(.small)
             Button("Quit") { NSApplication.shared.terminate(nil) }
@@ -632,15 +635,6 @@ final class IMUViewModel: ObservableObject {
         return String(format: "HOLDING %.1f cm", o.distance * 100)
     }
 
-    /// Countdown until a sustained rest recentres the origin.
-    var odometryRecentreText: String {
-        let o = odometry
-        guard o.atRest else { return "—" }
-        let remaining = 5.0 - o.stillFor
-        if remaining <= 0 { return "recentred" }
-        return String(format: "%.1fs", remaining)
-    }
-
     // MARK: Display pose text
 
     var poseCentreText: String {
@@ -701,6 +695,10 @@ final class IMUViewModel: ObservableObject {
 
     func recalibrate() {
         stream.recalibrate()
+    }
+
+    func zeroDisplacement() {
+        stream.zeroDisplacement()
     }
 
     private func tick() {
