@@ -25,7 +25,7 @@ struct MacIMULiveApp: App {
         WindowGroup("MacBook IMU") {
             ContentView()
         }
-        .defaultSize(width: 1060, height: 820)
+        .defaultSize(width: 1040, height: 720)
         .windowResizability(.contentSize)
         .commands {
             CommandGroup(replacing: .newItem) {}

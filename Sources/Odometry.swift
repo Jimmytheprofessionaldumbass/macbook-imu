@@ -55,6 +55,12 @@ struct OdometrySample {
     var speed: Double { velocity.magnitude }
     /// Current offset from the anchor, metres.
     var distance: Double { position.magnitude }
+    /// True when the origin was just recentred after a sustained rest.
+    var didRecentre = false
+    /// Seconds of continuous stillness (0 while moving).
+    var stillFor = 0.0
+    /// Largest offset reached during the burst in progress, metres.
+    var burstPeak = 0.0
 }
 
 final class Odometry {
@@ -65,7 +71,11 @@ final class Odometry {
     // is removed: ~0 at rest, ~1.2 m/s² for a gentle push.
     private let stillnessResidual = 0.20         // m/s² of kinematic acceleration
     private let stillnessGyroTolerance = 3.0     // deg/s
-    private let stillnessDwell = 0.25            // s of continuous stillness
+    private let stillnessDwell = 0.25            // s of stillness before the drift stops
+    // Only after this long with NO motion at all does the origin recentre. Short
+    // rests in the middle of a movement must not erase the displacement — that
+    // displacement is the measurement.
+    private let recentreAfter = 5.0              // s of continuous stillness
     private let typeOne = 0.015                  // degenerate cap on accel noise
     private let velocityDamping = 0.985          // per-sample leak, suppresses runaway
     private let maxSpeed = 6.0                   // m/s sanity clamp
@@ -78,6 +88,7 @@ final class Odometry {
     private var burstPeak = 0.0
     private var lastBurstDistance = 0.0
     private var lastAccelTime: Double?
+    private var rehomed = false
     private var sample = OdometrySample()
 
     /// Recent positions since the last re-anchor, for the visualizer trail.
@@ -120,21 +131,32 @@ final class Odometry {
         if isStill {
             stillSeconds += dt
             if stillSeconds >= stillnessDwell {
-                // ZUPT: the true velocity is zero, so whatever we integrated is
-                // error. Delete it, and re-anchor the origin.
+                // Rest stops the DRIFT: the true velocity is zero, so whatever we
+                // integrated into velocity is error. Kill it — this is what keeps
+                // the integrator bounded. Position is deliberately NOT reset here:
+                // the offset we have accumulated is the measurement.
                 if moving {
                     bursts += 1
                     lastBurstDistance = burstPeak
+                    moving = false
                 }
                 velocity = .zero
-                position = .zero
+            }
+            if stillSeconds >= recentreAfter {
+                // Only a sustained rest recentres. A pause mid-movement must not
+                // wipe out real displacement, so this needs 5 s of stillness with
+                // no motion at all.
+                if position.magnitude > 0.0005 {
+                    position = .zero
+                    trail.removeAll()
+                    rehomed = true
+                }
                 burstPeak = 0
-                moving = false
-                trail.removeAll()
             }
         } else {
             stillSeconds = 0
             moving = true
+            rehomed = false
         }
 
         // ── Integrate only while moving ───────────────────────────────────────
@@ -159,7 +181,10 @@ final class Odometry {
             atRest: isStill && stillSeconds >= stillnessDwell,
             restDuration: stillSeconds,
             bursts: bursts,
-            lastBurstDistance: lastBurstDistance
+            lastBurstDistance: lastBurstDistance,
+            didRecentre: rehomed,
+            stillFor: stillSeconds,
+            burstPeak: burstPeak
         )
     }
 
@@ -174,6 +199,7 @@ final class Odometry {
         lastAccelTime = nil
         trail.removeAll()
         trailTick = 0
+        rehomed = false
         sample = OdometrySample()
     }
 }

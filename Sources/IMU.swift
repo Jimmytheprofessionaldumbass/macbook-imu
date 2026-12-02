@@ -205,6 +205,7 @@ final class LidAngleSensor {
 
     private var manager: IOHIDManager?
     private var device: IOHIDDevice?
+    private var lastGood: Double?
     private(set) var lastError: String?
 
     func start() {
@@ -238,10 +239,20 @@ final class LidAngleSensor {
     }
 
     /// Current lid angle in degrees: 0 = closed, ~90 = upright, up to ~180.
-    /// Returns nil when the reading is unavailable or clearly invalid.
+    ///
+    /// The sensor returns the occasional glitched report (e.g. `01 66 01` =
+    /// 358°, where the high byte flipped). A single read is therefore not
+    /// trustworthy: take the first plausible value from a few attempts, and
+    /// otherwise repeat the last good one so the UI never flickers to "—".
     func readAngle() -> Double? {
-        guard let device else { return nil }
-        return readAngle(from: device)
+        guard let device else { return lastGood }
+        for _ in 0..<3 {
+            if let value = readAngle(from: device) {
+                lastGood = value
+                return value
+            }
+        }
+        return lastGood
     }
 
     private func readAngle(from device: IOHIDDevice) -> Double? {

@@ -345,15 +345,19 @@ struct ReadoutRow: View {
     var tint: Color = Color.primary
 
     var body: some View {
-        HStack {
+        HStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(Color.secondary)
-            Spacer(minLength: 8)
+                .lineLimit(1)
+            Spacer(minLength: 4)
             Text(value)
-                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
+        .frame(height: 15)          // fixed so 31 rows fit any window height
     }
 }
 
@@ -373,7 +377,7 @@ struct ContentView: View {
             }
             .padding(.bottom, 8)
         }
-        .frame(minWidth: 1000, idealWidth: 1060, minHeight: 780, idealHeight: 820)
+        .frame(minWidth: 980, idealWidth: 1040, minHeight: 640, idealHeight: 720)
         .onAppear {
             model.start()
             // macOS restores the last window state, which may be "minimized".
@@ -411,7 +415,7 @@ struct ContentView: View {
     private var numbersPane: some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     group("ACCELEROMETER") {
                         ReadoutRow(label: "x", value: fmt(model.accel.x, 4) + " g", tint: Color.green)
                         ReadoutRow(label: "y", value: fmt(model.accel.y, 4) + " g", tint: Color.green)
@@ -460,10 +464,11 @@ struct ContentView: View {
                                    tint: model.odometry.atRest ? Color.secondary : Color.orange)
                         ReadoutRow(label: "speed", value: String(format: "%.2f m/s", model.odometry.speed))
                         ReadoutRow(label: "state",
-                                   value: model.odometry.atRest
-                                        ? String(format: "AT REST %.1fs", model.odometry.restDuration)
-                                        : String(format: "MOVING · peak %.1f cm", model.odometry.lastBurstDistance * 100),
+                                   value: model.odometryStateText,
                                    tint: model.odometry.atRest ? Color.green : Color.orange)
+                        ReadoutRow(label: "recentre in",
+                                   value: model.odometryRecentreText,
+                                   tint: Color.secondary)
                         ReadoutRow(label: "bursts", value: "\(model.odometry.bursts)")
                     }
                     group("SENSOR") {
@@ -514,18 +519,19 @@ struct ContentView: View {
                 .frame(width: 9, height: 9)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 1) {
             Text(title)
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: 8, weight: .bold))
                 .foregroundStyle(Color.secondary.opacity(0.7))
             content()
         }
-        .padding(7)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -594,6 +600,27 @@ final class IMUViewModel: ObservableObject {
         case .display:
             return "Camera fixed to the screen panel — the panel is the origin"
         }
+    }
+
+    /// What the odometry is doing right now, in words.
+    var odometryStateText: String {
+        let o = odometry
+        if !o.atRest {
+            return String(format: "MOVING · peak %.1f cm", max(o.burstPeak, o.distance) * 100)
+        }
+        if o.distance < 0.0005 {
+            return String(format: "AT REST %.1fs", o.stillFor)
+        }
+        return String(format: "HOLDING %.1f cm", o.distance * 100)
+    }
+
+    /// Countdown until a sustained rest recentres the origin.
+    var odometryRecentreText: String {
+        let o = odometry
+        guard o.atRest else { return "—" }
+        let remaining = 5.0 - o.stillFor
+        if remaining <= 0 { return "recentred" }
+        return String(format: "%.1fs", remaining)
     }
 
     // MARK: Display pose text
